@@ -1,6 +1,9 @@
+
 import asyncio
 import os
 import sqlite3
+import csv
+import io
 from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher, F
@@ -10,7 +13,8 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
-    ReplyKeyboardRemove, InlineKeyboardMarkup, InlineKeyboardButton
+    ReplyKeyboardRemove, InlineKeyboardMarkup, InlineKeyboardButton,
+    BufferedInputFile
 )
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -19,13 +23,15 @@ DB_PATH = os.getenv("DB_PATH", "applications.db")
 
 if not BOT_TOKEN:
     raise RuntimeError("Не задана переменная BOT_TOKEN")
+
 ADMIN_IDS = {
     int(value.strip())
     for value in ADMIN_IDS_RAW.split(",")
     if value.strip().isdigit()
 }
+
 if not ADMIN_IDS:
-    raise RuntimeError("Не заданы ADMIN_IDS. Укажите Telegram ID администраторов через запятую.")
+    raise RuntimeError("Не заданы ADMIN_IDS.")
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -65,19 +71,65 @@ def init_db():
         """)
 
 
+def format_date(value):
+    try:
+        date = datetime.fromisoformat(value)
+        return date.strftime("%d.%m.%Y %H:%M UTC")
+    except (ValueError, TypeError):
+        return value or "Не указана"
+
+
+def user_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="📝 Подать заявку")],
+            [KeyboardButton(text="📋 Мои заявки")]
+        ],
+        resize_keyboard=True
+    )
+
+
 def done_keyboard():
     return ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text="Готово, отправить заявку")]],
-        resize_keyboard=True,
-        one_time_keyboard=False
+        resize_keyboard=True
     )
 
 
 def admin_keyboard(app_id: int):
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Принять", callback_data=f"decision:accept:{app_id}"),
-        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"decision:reject:{app_id}")
-    ]])
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="✅ Принять",
+                callback_data=f"decision:accept:{app_id}"
+            ),
+            InlineKeyboardButton(
+                text="❌ Отклонить",
+                callback_data=f"decision:reject:{app_id}"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🗑 Удалить заявку",
+                callback_data=f"delete:{app_id}"
+            )
+        ]
+    ])
+
+
+def delete_confirm_keyboard(app_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="✅ Да, удалить",
+                callback_data=f"delete_confirm:{app_id}"
+            ),
+            InlineKeyboardButton(
+                text="↩ Отмена",
+                callback_data=f"delete_cancel:{app_id}"
+            )
+        ]
+    ])
 
 
 def user_label(message: Message):
@@ -90,22 +142,20 @@ def user_label(message: Message):
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
-    keyboard = ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="📝 Подать заявку")],
-                  [KeyboardButton(text="📋 Мои заявки")]],
-        resize_keyboard=True
-    )
     await message.answer(
         "Привет! Это бот подачи заявок команд Standoff 2.\n\n"
         "Нажми «Подать заявку», чтобы заполнить анкету.",
-        reply_markup=keyboard
+        reply_markup=user_keyboard()
     )
 
 
 @dp.message(Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Заполнение отменено.", reply_markup=ReplyKeyboardRemove())
+    await message.answer(
+        "Заполнение отменено.",
+        reply_markup=ReplyKeyboardRemove()
+    )
 
 
 @dp.message(F.text == "📝 Подать заявку")
@@ -137,13 +187,67 @@ async def my_applications(message: Message):
         "accepted": "✅ Принята",
         "rejected": "❌ Отклонена"
     }
+
     lines = ["Твои последние заявки:"]
     for row in rows:
         lines.append(
             f"№{row['id']} · {row['team_name']}\n"
+            f"📅 {format_date(row['created_at'])}\n"
             f"{status_names.get(row['status'], row['status'])}"
         )
+
     await message.answer("\n\n".join(lines))
+
+
+@dp.message(Command("export_teams"))
+async def export_teams(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        await message.answer("У тебя нет прав администратора.")
+        return
+
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, team_name, created_at, status "
+            "FROM applications ORDER BY id DESC"
+        ).fetchall()
+
+    if not rows:
+        await message.answer("Заявок пока нет.")
+        return
+
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, delimiter=";")
+
+    writer.writerow([
+        "Номер заявки",
+        "Название команды",
+        "Дата подачи",
+        "Статус"
+    ])
+
+    status_names = {
+        "pending": "На рассмотрении",
+        "accepted": "Принята",
+        "rejected": "Отклонена"
+    }
+
+    for row in rows:
+        writer.writerow([
+            row["id"],
+            row["team_name"],
+            format_date(row["created_at"]),
+            status_names.get(row["status"], row["status"])
+        ])
+
+    file = BufferedInputFile(
+        output.getvalue().encode("utf-8-sig"),
+        filename="teams_export.csv"
+    )
+
+    await message.answer_document(
+        file,
+        caption=f"📊 Экспорт заявок. Всего: {len(rows)}"
+    )
 
 
 @dp.message(Application.ranks)
@@ -151,6 +255,7 @@ async def get_ranks(message: Message, state: FSMContext):
     if not message.text:
         await message.answer("Напиши ранги текстом.")
         return
+
     await state.update_data(ranks=message.text.strip())
     await state.set_state(Application.team_id)
     await message.answer("2/5. Напиши ID своей команды.")
@@ -161,6 +266,7 @@ async def get_team_id(message: Message, state: FSMContext):
     if not message.text:
         await message.answer("Отправь ID команды текстом.")
         return
+
     await state.update_data(team_id=message.text.strip())
     await state.set_state(Application.team_name)
     await message.answer("3/5. Напиши название команды.")
@@ -171,6 +277,7 @@ async def get_team_name(message: Message, state: FSMContext):
     if not message.text:
         await message.answer("Отправь название команды текстом.")
         return
+
     await state.update_data(team_name=message.text.strip())
     await state.set_state(Application.captain)
     await message.answer("4/5. Напиши игровой ник капитана команды.")
@@ -181,8 +288,10 @@ async def get_captain(message: Message, state: FSMContext):
     if not message.text:
         await message.answer("Отправь ник капитана текстом.")
         return
+
     await state.update_data(captain=message.text.strip(), photos=[])
     await state.set_state(Application.screenshots)
+
     await message.answer(
         "5/5. Отправь скриншоты подписок тиммейтов.\n\n"
         "Можно отправить несколько фотографий по одной. "
@@ -196,9 +305,11 @@ async def get_captain(message: Message, state: FSMContext):
 async def get_screenshot(message: Message, state: FSMContext):
     data = await state.get_data()
     photos = data.get("photos", [])
+
     if len(photos) >= 10:
         await message.answer("Можно прикрепить не более 10 скриншотов.")
         return
+
     photos.append(message.photo[-1].file_id)
     await state.update_data(photos=photos)
     await message.answer(f"Скриншот добавлен: {len(photos)}.")
@@ -208,16 +319,19 @@ async def get_screenshot(message: Message, state: FSMContext):
 async def submit_application(message: Message, state: FSMContext):
     data = await state.get_data()
     photos = data.get("photos", [])
+
     if not photos:
         await message.answer("Сначала отправь хотя бы один скриншот.")
         return
 
     user = message.from_user
     created = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
     with db() as conn:
         cursor = conn.execute(
             """INSERT INTO applications
-            (user_id, username, ranks, team_id, team_name, captain, photos, status, created_at)
+            (user_id, username, ranks, team_id, team_name, captain,
+             photos, status, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
             (
                 user.id,
@@ -233,15 +347,11 @@ async def submit_application(message: Message, state: FSMContext):
         app_id = cursor.lastrowid
 
     await state.clear()
+
     await message.answer(
         f"✅ Заявка №{app_id} отправлена!\n"
-        "Статус: ⏳ На рассмотрении.\n"
-        "Я сообщу тебе, когда администратор примет решение.",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=[[KeyboardButton(text="📝 Подать заявку")],
-                      [KeyboardButton(text="📋 Мои заявки")]],
-            resize_keyboard=True
-        )
+        "Статус: ⏳ На рассмотрении.",
+        reply_markup=user_keyboard()
     )
 
     caption = (
@@ -252,18 +362,26 @@ async def submit_application(message: Message, state: FSMContext):
         f"Капитан: {data['captain']}\n"
         f"Пользователь: {user_label(message)}\n"
         f"Telegram ID: {user.id}\n"
+        f"📅 Дата: {format_date(created)}\n"
         f"Скриншотов: {len(photos)}\n\n"
         "Статус: ⏳ На рассмотрении"
     )
 
     for admin_id in ADMIN_IDS:
         try:
-            await bot.send_message(admin_id, caption, reply_markup=admin_keyboard(app_id))
+            await bot.send_message(
+                admin_id,
+                caption,
+                reply_markup=admin_keyboard(app_id)
+            )
+
             for index, file_id in enumerate(photos, start=1):
                 await bot.send_photo(
-                    admin_id, file_id,
+                    admin_id,
+                    file_id,
                     caption=f"Заявка №{app_id} · Скриншот {index}/{len(photos)}"
                 )
+
         except Exception as error:
             print(f"Не удалось отправить заявку администратору {admin_id}: {error}")
 
@@ -271,7 +389,7 @@ async def submit_application(message: Message, state: FSMContext):
 @dp.callback_query(F.data.startswith("decision:"))
 async def process_decision(callback: CallbackQuery):
     if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer("У тебя нет прав администратора.", show_alert=True)
+        await callback.answer("Нет прав администратора.", show_alert=True)
         return
 
     try:
@@ -281,27 +399,38 @@ async def process_decision(callback: CallbackQuery):
         await callback.answer("Некорректная команда.")
         return
 
-    new_status = "accepted" if action == "accept" else "rejected"
     if action not in ("accept", "reject"):
         await callback.answer("Неизвестное действие.")
         return
+
+    new_status = "accepted" if action == "accept" else "rejected"
 
     with db() as conn:
         row = conn.execute(
             "SELECT user_id, team_name, status FROM applications WHERE id=?",
             (app_id,)
         ).fetchone()
+
         if not row:
             await callback.answer("Заявка не найдена.", show_alert=True)
             return
+
         if row["status"] != "pending":
-            await callback.answer("Эту заявку уже обработал администратор.", show_alert=True)
+            await callback.answer(
+                "Эту заявку уже обработали.",
+                show_alert=True
+            )
             return
+
         conn.execute(
             "UPDATE applications SET status=?, decided_by=?, decision_at=? "
             "WHERE id=? AND status='pending'",
-            (new_status, callback.from_user.id,
-             datetime.now(timezone.utc).isoformat(timespec="seconds"), app_id)
+            (
+                new_status,
+                callback.from_user.id,
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                app_id
+            )
         )
 
     if new_status == "accepted":
@@ -316,10 +445,81 @@ async def process_decision(callback: CallbackQuery):
 
     await callback.message.edit_text(result_text)
     await callback.answer("Решение сохранено.")
+
     try:
         await bot.send_message(row["user_id"], user_text)
     except Exception as error:
-        print(f"Не удалось уведомить пользователя {row['user_id']}: {error}")
+        print(f"Не удалось уведомить пользователя: {error}")
+
+
+@dp.callback_query(F.data.startswith("delete:"))
+async def ask_delete(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Нет прав администратора.", show_alert=True)
+        return
+
+    try:
+        app_id = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректная заявка.")
+        return
+
+    with db() as conn:
+        row = conn.execute(
+            "SELECT id FROM applications WHERE id=?",
+            (app_id,)
+        ).fetchone()
+
+    if not row:
+        await callback.answer("Заявка уже отсутствует.", show_alert=True)
+        return
+
+    await callback.message.edit_reply_markup(
+        reply_markup=delete_confirm_keyboard(app_id)
+    )
+    await callback.answer("Подтверди удаление.")
+
+
+@dp.callback_query(F.data.startswith("delete_cancel:"))
+async def cancel_delete(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Нет прав администратора.", show_alert=True)
+        return
+
+    app_id = int(callback.data.split(":")[1])
+
+    await callback.message.edit_reply_markup(
+        reply_markup=admin_keyboard(app_id)
+    )
+    await callback.answer("Удаление отменено.")
+
+
+@dp.callback_query(F.data.startswith("delete_confirm:"))
+async def confirm_delete(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Нет прав администратора.", show_alert=True)
+        return
+
+    try:
+        app_id = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректная заявка.")
+        return
+
+    with db() as conn:
+        cursor = conn.execute(
+            "DELETE FROM applications WHERE id=?",
+            (app_id,)
+        )
+
+    if cursor.rowcount == 0:
+        await callback.answer("Заявка уже удалена.", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        f"🗑 Заявка №{app_id} удалена администратором."
+    )
+    await callback.answer("Заявка удалена.")
 
 
 async def main():
