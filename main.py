@@ -96,7 +96,6 @@ def init_db():
             )
         """)
 
-        # Игроки. Старые поля сохранены.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS players (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -108,7 +107,6 @@ def init_db():
             )
         """)
 
-        # Новые поля для авторизации.
         player_columns = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(players)")
@@ -124,14 +122,12 @@ def init_db():
                 "ALTER TABLE players ADD COLUMN approved INTEGER NOT NULL DEFAULT 1"
             )
 
-        # Уникальность Telegram username.
         conn.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS
             idx_players_nickname_unique
             ON players(nickname COLLATE NOCASE)
         """)
 
-        # Кланы.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS clans (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,7 +139,6 @@ def init_db():
             )
         """)
 
-        # Участники кланов.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS clan_members (
                 clan_id INTEGER NOT NULL,
@@ -157,7 +152,6 @@ def init_db():
             )
         """)
 
-        # Заявки в кланы.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS clan_join_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -173,7 +167,6 @@ def init_db():
             )
         """)
 
-        # Матчи.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS matches (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -184,7 +177,6 @@ def init_db():
             )
         """)
 
-        # Игроки в матчах.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS match_players (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -296,8 +288,7 @@ def current_player(request):
 
 
 def player_required(request):
-    player = current_player(request)
-    return player
+    return current_player(request)
 
 
 def json_error(message, status=400):
@@ -809,6 +800,17 @@ async def confirm_delete(callback: CallbackQuery):
 
 
 # =========================================================
+# API: HEALTH
+# =========================================================
+
+async def health(request):
+    return web.json_response({
+        "status": "ok",
+        "service": "ELITE DOMINION API"
+    })
+
+
+# =========================================================
 # API: ADMIN LOGIN
 # =========================================================
 
@@ -1129,7 +1131,7 @@ async def api_clans(request):
                 c.captain_id,
                 p.nickname AS captain,
                 c.created_at,
-                COUNT(cm.player_id) AS members,
+                COUNT(DISTINCT cm.player_id) AS members,
                 COALESCE(SUM(pl.elo), 0) AS total_elo
             FROM clans c
             JOIN players p ON p.id=c.captain_id
@@ -1213,7 +1215,7 @@ async def api_clan_detail(request):
             return json_error("Клан не найден", 404)
 
         members = conn.execute("""
-            SELECT p.id, p.nickname, p.elo, p.wins, p.losses
+            SELECT p.id, p.nickname, p.elo, p.wins, p.losses, p.created_at
             FROM clan_members cm
             JOIN players p ON p.id=cm.player_id
             WHERE cm.clan_id=?
@@ -1398,7 +1400,7 @@ async def api_remove_clan_member(request):
 
 
 # =========================================================
-# API: MATCHES - ADMIN ONLY
+# API: MATCHES
 # =========================================================
 
 async def api_create_match(request):
@@ -1538,12 +1540,17 @@ async def api_admin_players(request):
 
 
 # =========================================================
-# CORS
+# CORS + REQUEST LOGGING
 # =========================================================
 
 @web.middleware
 async def cors_middleware(request, handler):
     origin = request.headers.get("Origin", "")
+
+    print(
+        f"HTTP {request.method} {request.path} "
+        f"origin={origin or 'none'}"
+    )
 
     if request.method == "OPTIONS":
         response = web.Response(status=204)
@@ -1552,6 +1559,9 @@ async def cors_middleware(request, handler):
             response = await handler(request)
         except web.HTTPException as error:
             response = error
+        except Exception as error:
+            print(f"API ERROR: {type(error).__name__}: {error}")
+            response = json_error("Внутренняя ошибка сервера", 500)
 
     if origin and origin == SITE_ORIGIN:
         response.headers["Access-Control-Allow-Origin"] = origin
@@ -1572,6 +1582,10 @@ async def cors_middleware(request, handler):
 
 def create_api():
     app = web.Application(middlewares=[cors_middleware])
+
+    # Проверка сервера
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
 
     # Авторизация
     app.router.add_post("/api/admin/login", api_login)
@@ -1643,6 +1657,7 @@ async def main():
     await site.start()
 
     print(f"API started on port {PORT}")
+    print(f"Health check: http://0.0.0.0:{PORT}/health")
     print("Telegram bot started.")
 
     try:
