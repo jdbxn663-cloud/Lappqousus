@@ -9,7 +9,6 @@ import time
 import hmac
 import hashlib
 import re
-import json
 
 from datetime import datetime, timezone
 
@@ -57,6 +56,7 @@ if not ADMIN_IDS:
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
+
 
 # =========================================================
 # DATABASE
@@ -376,6 +376,23 @@ def delete_confirm_keyboard(app_id):
     ])
 
 
+# КНОПКИ ЗАЯВОК В КЛАН
+
+def clan_request_keyboard(request_id):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="✅ Принять",
+                callback_data=f"clanreq:accept:{request_id}"
+            ),
+            InlineKeyboardButton(
+                text="❌ Отклонить",
+                callback_data=f"clanreq:reject:{request_id}"
+            )
+        ]
+    ])
+
+
 def user_label(message):
     user = message.from_user
 
@@ -657,7 +674,7 @@ async def submit_application(message: Message, state: FSMContext):
 
 
 # =========================================================
-# BOT: DECISIONS
+# BOT: APPLICATION DECISIONS
 # =========================================================
 
 @dp.callback_query(F.data.startswith("decision:"))
@@ -794,6 +811,115 @@ async def confirm_delete(callback: CallbackQuery):
         f"🗑 Заявка №{app_id} удалена администратором."
     )
     await callback.answer("Заявка удалена.")
+
+
+# =========================================================
+# BOT: CLAN REQUEST DECISIONS
+# =========================================================
+
+@dp.callback_query(F.data.startswith("clanreq:"))
+async def process_clan_request(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer(
+            "Нет прав администратора.",
+            show_alert=True
+        )
+        return
+
+    try:
+        _, action, request_id_text = callback.data.split(":")
+        request_id = int(request_id_text)
+    except (ValueError, AttributeError):
+        await callback.answer("Некорректная заявка.")
+        return
+
+    if action not in ("accept", "reject"):
+        await callback.answer("Неизвестное действие.")
+        return
+
+    try:
+        with db() as conn:
+            row = conn.execute("""
+                SELECT
+                    r.id,
+                    r.clan_id,
+                    r.player_id,
+                    r.status,
+                    p.nickname,
+                    c.name AS clan_name
+                FROM clan_join_requests r
+                JOIN players p ON p.id = r.player_id
+                JOIN clans c ON c.id = r.clan_id
+                WHERE r.id = ?
+            """, (request_id,)).fetchone()
+
+            if not row:
+                await callback.answer(
+                    "Заявка не найдена.",
+                    show_alert=True
+                )
+                return
+
+            if row["status"] != "pending":
+                await callback.answer(
+                    "Заявка уже обработана.",
+                    show_alert=True
+                )
+                return
+
+            if action == "accept":
+                existing = conn.execute(
+                    "SELECT clan_id FROM clan_members WHERE player_id=?",
+                    (row["player_id"],)
+                ).fetchone()
+
+                if existing:
+                    await callback.answer(
+                        "Игрок уже состоит в клане.",
+                        show_alert=True
+                    )
+                    return
+
+                conn.execute("""
+                    INSERT INTO clan_members
+                    (clan_id, player_id, joined_at)
+                    VALUES (?, ?, ?)
+                """, (row["clan_id"], row["player_id"], now()))
+
+                conn.execute("""
+                    UPDATE clan_join_requests
+                    SET status='accepted'
+                    WHERE id=?
+                """, (request_id,))
+
+                result = (
+                    f"✅ ЗАЯВКА ПРИНЯТА\n\n"
+                    f"Игрок: {row['nickname']}\n"
+                    f"Клан: {row['clan_name']}"
+                )
+
+            else:
+                conn.execute("""
+                    UPDATE clan_join_requests
+                    SET status='rejected'
+                    WHERE id=?
+                """, (request_id,))
+
+                result = (
+                    f"❌ ЗАЯВКА ОТКЛОНЕНА\n\n"
+                    f"Игрок: {row['nickname']}\n"
+                    f"Клан: {row['clan_name']}"
+                )
+
+    except sqlite3.IntegrityError:
+        await callback.answer(
+            "Не удалось добавить игрока. Возможно, он уже в другом клане.",
+            show_alert=True
+        )
+        return
+
+    await callback.message.edit_text(result)
+    await callback.answer("Решение сохранено.")
 
 
 # =========================================================
@@ -1107,18 +1233,38 @@ async def api_delete_player(request):
         if not exists:
             return json_error("Игрок не найден", 404)
 
-        # Кланы, где игрок капитан, удаляются вместе с составом
         for row in conn.execute(
             "SELECT id FROM clans WHERE captain_id=?", (player_id,)
         ).fetchall():
-            conn.execute("DELETE FROM clan_join_requests WHERE clan_id=?", (row["id"],))
-            conn.execute("DELETE FROM clan_members WHERE clan_id=?", (row["id"],))
-            conn.execute("DELETE FROM clans WHERE id=?", (row["id"],))
+            conn.execute(
+                "DELETE FROM clan_join_requests WHERE clan_id=?",
+                (row["id"],)
+            )
+            conn.execute(
+                "DELETE FROM clan_members WHERE clan_id=?",
+                (row["id"],)
+            )
+            conn.execute(
+                "DELETE FROM clans WHERE id=?",
+                (row["id"],)
+            )
 
-        conn.execute("DELETE FROM match_players WHERE player_id=?", (player_id,))
-        conn.execute("DELETE FROM clan_join_requests WHERE player_id=?", (player_id,))
-        conn.execute("DELETE FROM clan_members WHERE player_id=?", (player_id,))
-        conn.execute("DELETE FROM players WHERE id=?", (player_id,))
+        conn.execute(
+            "DELETE FROM match_players WHERE player_id=?",
+            (player_id,)
+        )
+        conn.execute(
+            "DELETE FROM clan_join_requests WHERE player_id=?",
+            (player_id,)
+        )
+        conn.execute(
+            "DELETE FROM clan_members WHERE player_id=?",
+            (player_id,)
+        )
+        conn.execute(
+            "DELETE FROM players WHERE id=?",
+            (player_id,)
+        )
 
     return web.json_response({"success": True})
 
@@ -1234,6 +1380,10 @@ async def api_clan_detail(request):
     })
 
 
+# =========================================================
+# API: JOIN CLAN + TELEGRAM NOTIFICATION
+# =========================================================
+
 async def api_join_clan(request):
     player = player_required(request)
 
@@ -1247,7 +1397,7 @@ async def api_join_clan(request):
 
     with db() as conn:
         clan = conn.execute(
-            "SELECT id FROM clans WHERE id=?",
+            "SELECT id, name FROM clans WHERE id=?",
             (clan_id,)
         ).fetchone()
 
@@ -1262,17 +1412,76 @@ async def api_join_clan(request):
         if membership:
             return json_error("Ты уже состоишь в клане")
 
-        try:
+        old_request = conn.execute("""
+            SELECT id, status
+            FROM clan_join_requests
+            WHERE clan_id=? AND player_id=?
+        """, (clan_id, player["id"])).fetchone()
+
+        if old_request:
+            if old_request["status"] == "pending":
+                return json_error("Заявка уже отправлена")
+
             conn.execute("""
+                UPDATE clan_join_requests
+                SET status='pending', created_at=?
+                WHERE id=?
+            """, (now(), old_request["id"]))
+
+            request_id = old_request["id"]
+
+        else:
+            cursor = conn.execute("""
                 INSERT INTO clan_join_requests
                 (clan_id, player_id, created_at, status)
                 VALUES (?, ?, ?, 'pending')
             """, (clan_id, player["id"], now()))
-        except sqlite3.IntegrityError:
-            return json_error("Заявка уже существует")
 
-    return web.json_response({"success": True})
+            request_id = cursor.lastrowid
 
+        player_nickname = player["nickname"]
+        clan_name = clan["name"]
+
+    message_text = (
+        "🆕 НОВАЯ ЗАЯВКА В КЛАН\n\n"
+        f"👤 Игрок: {player_nickname}\n"
+        f"🏆 Клан: {clan_name}\n"
+        f"🆔 ID заявки: {request_id}\n\n"
+        "Выберите действие:"
+    )
+
+    sent_count = 0
+
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                admin_id,
+                message_text,
+                reply_markup=clan_request_keyboard(request_id)
+            )
+            sent_count += 1
+        except Exception as error:
+            print(
+                f"Ошибка отправки заявки администратору "
+                f"{admin_id}: {error}"
+            )
+
+    if sent_count == 0:
+        print(
+            f"ВНИМАНИЕ: заявка {request_id} сохранена, "
+            "но Telegram-уведомление никому не отправлено."
+        )
+
+    return web.json_response({
+        "success": True,
+        "message": "Заявка отправлена администраторам",
+        "request_id": request_id
+    })
+
+
+# =========================================================
+# API: CLAN REQUESTS
+# =========================================================
 
 async def api_clan_requests(request):
     player = player_required(request)
@@ -1665,24 +1874,34 @@ def create_api():
     # Кланы
     app.router.add_get("/api/clans", api_clans)
 
-    # Удаление клана администратором
     app.router.add_delete(
         "/api/admin/clans/{clan_id}",
         api_admin_delete_clan
     )
 
-    app.router.add_delete("/api/clans/{clan_id}", api_admin_delete_clan)
+    app.router.add_delete(
+        "/api/clans/{clan_id}",
+        api_admin_delete_clan
+    )
+
     app.router.add_post("/api/clans", api_create_clan)
     app.router.add_get("/api/clans/{clan_id}", api_clan_detail)
-    app.router.add_post("/api/clans/{clan_id}/join", api_join_clan)
+
+    app.router.add_post(
+        "/api/clans/{clan_id}/join",
+        api_join_clan
+    )
+
     app.router.add_get(
         "/api/clans/{clan_id}/requests",
         api_clan_requests
     )
+
     app.router.add_post(
         "/api/clan-requests/{request_id}/decision",
         api_decide_clan_request
     )
+
     app.router.add_delete(
         "/api/clans/{clan_id}/members/{player_id}",
         api_remove_clan_member
