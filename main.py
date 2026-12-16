@@ -26,7 +26,6 @@ from aiogram.types import (
     BufferedInputFile
 )
 
-
 # =========================================================
 # CONFIG
 # =========================================================
@@ -59,7 +58,6 @@ if not ADMIN_IDS:
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
-
 # =========================================================
 # DATABASE
 # =========================================================
@@ -78,7 +76,6 @@ def now():
 def init_db():
     with db() as conn:
 
-        # СТАРАЯ ТАБЛИЦА ЗАЯВОК. НЕ УДАЛЯТЬ.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS applications (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1400,6 +1397,52 @@ async def api_remove_clan_member(request):
 
 
 # =========================================================
+# API: ADMIN DELETE CLAN
+# =========================================================
+
+async def api_admin_delete_clan(request):
+    if not check_admin(request):
+        return json_error("Нет доступа", 401)
+
+    try:
+        clan_id = int(request.match_info["clan_id"])
+    except (ValueError, TypeError):
+        return json_error("Некорректный ID клана")
+
+    with db() as conn:
+        clan = conn.execute(
+            "SELECT id, name, tag FROM clans WHERE id=?",
+            (clan_id,)
+        ).fetchone()
+
+        if not clan:
+            return json_error("Клан не найден", 404)
+
+        conn.execute(
+            "DELETE FROM clan_join_requests WHERE clan_id=?",
+            (clan_id,)
+        )
+
+        conn.execute(
+            "DELETE FROM clan_members WHERE clan_id=?",
+            (clan_id,)
+        )
+
+        conn.execute(
+            "DELETE FROM clans WHERE id=?",
+            (clan_id,)
+        )
+
+    return web.json_response({
+        "success": True,
+        "message": "Клан удалён",
+        "clan_id": clan_id,
+        "name": clan["name"],
+        "tag": clan["tag"]
+    })
+
+
+# =========================================================
 # API: MATCHES
 # =========================================================
 
@@ -1583,7 +1626,6 @@ async def cors_middleware(request, handler):
 def create_api():
     app = web.Application(middlewares=[cors_middleware])
 
-    # Проверка сервера
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
 
@@ -1613,6 +1655,13 @@ def create_api():
 
     # Кланы
     app.router.add_get("/api/clans", api_clans)
+
+    # Удаление клана администратором
+    app.router.add_delete(
+        "/api/admin/clans/{clan_id}",
+        api_admin_delete_clan
+    )
+
     app.router.add_post("/api/clans", api_create_clan)
     app.router.add_get("/api/clans/{clan_id}", api_clan_detail)
     app.router.add_post("/api/clans/{clan_id}/join", api_join_clan)
