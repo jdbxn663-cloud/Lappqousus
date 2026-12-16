@@ -1107,6 +1107,15 @@ async def api_delete_player(request):
         if not exists:
             return json_error("Игрок не найден", 404)
 
+        # Кланы, где игрок капитан, удаляются вместе с составом
+        for row in conn.execute(
+            "SELECT id FROM clans WHERE captain_id=?", (player_id,)
+        ).fetchall():
+            conn.execute("DELETE FROM clan_join_requests WHERE clan_id=?", (row["id"],))
+            conn.execute("DELETE FROM clan_members WHERE clan_id=?", (row["id"],))
+            conn.execute("DELETE FROM clans WHERE id=?", (row["id"],))
+
+        conn.execute("DELETE FROM match_players WHERE player_id=?", (player_id,))
         conn.execute("DELETE FROM clan_join_requests WHERE player_id=?", (player_id,))
         conn.execute("DELETE FROM clan_members WHERE player_id=?", (player_id,))
         conn.execute("DELETE FROM players WHERE id=?", (player_id,))
@@ -1601,7 +1610,7 @@ async def cors_middleware(request, handler):
         try:
             response = await handler(request)
         except web.HTTPException as error:
-            response = error
+            response = json_error(error.reason or "Ошибка", error.status)
         except Exception as error:
             print(f"API ERROR: {type(error).__name__}: {error}")
             response = json_error("Внутренняя ошибка сервера", 500)
@@ -1662,6 +1671,7 @@ def create_api():
         api_admin_delete_clan
     )
 
+    app.router.add_delete("/api/clans/{clan_id}", api_admin_delete_clan)
     app.router.add_post("/api/clans", api_create_clan)
     app.router.add_get("/api/clans/{clan_id}", api_clan_detail)
     app.router.add_post("/api/clans/{clan_id}/join", api_join_clan)
